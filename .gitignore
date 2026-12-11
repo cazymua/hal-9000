@@ -22,4 +22,5 @@ documents_pdf/
 
 # Système
 Thumbs.db
-.DS_Store
+.DS_Storeapi_keys.txt
+.env

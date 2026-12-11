@@ -1,0 +1,25 @@
+# Secrets
+.env
+api_keys.txt
+
+# Environnements virtuels
+.venv/
+venv/
+venv313/
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+
+# Données locales
+hal_memory.db
+audio_out/
+documents_pdf/
+.huggingface/
+.cache/
+
+# Système
+Thumbs.db
+.DS_Store

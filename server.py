@@ -14,14 +14,25 @@ from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from openai import AsyncOpenAI
 
+# Import des 4 plugins Agnes (météo, recherche web, PDF RAG, domotique)
+try:
+    from hal9000_agnes_plugin import TOOLS, execute_tool
+    PLUGINS_OK = True
+except Exception as e:
+    print(f"[ATTENTION] Plugins non chargés : {e}")
+    TOOLS = []
+    async def execute_tool(name, args):
+        return f"Plugin indisponible : {name}"
+    PLUGINS_OK = False
+
 # ============================================================
 # CONFIGURATION
 # ============================================================
-API_BASE_URL = "https://apihub.agnes-ai.com/v1"
-PRIMARY_MODEL = "agnes-3.0-flash"
+API_BASE_URL = os.getenv("AGNES_BASE_URL", "https://apihub.agnes-ai.com/v1")
+PRIMARY_MODEL = os.getenv("AGNES_MODEL", "agnes-2.5-flash")
 FALLBACK_MODEL = "agnes-2.5-flash"
 RPM_PAR_CLE = 10
-MAX_TOKENS = 8192 # Capacité de réponse maximale
+MAX_TOKENS = 8192
 
 AUDIO_DIR = Path("audio_out")
 AUDIO_DIR.mkdir(exist_ok=True)
@@ -34,17 +45,14 @@ DB_FILE = Path("hal_memory.db")
 def init_db():
     conn = sqlite3.connect(DB_FILE)
     c = conn.cursor()
-    # Table pour l'historique
     c.execute('''CREATE TABLE IF NOT EXISTS interactions
-                 (id INTEGER PRIMARY KEY AUTOINCREMENT, 
+                 (id INTEGER PRIMARY KEY AUTOINCREMENT,
                   timestamp DATETIME DEFAULT CURRENT_TIMESTAMP,
                   user_text TEXT, ai_response TEXT, category TEXT)''')
-    # Table pour le profil de l'utilisateur (apprentissage)
     c.execute('''CREATE TABLE IF NOT EXISTS profile
                  (id INTEGER PRIMARY KEY CHECK (id = 1),
                   summary TEXT)''')
-    # Initialiser le profil s'il n'existe pas
-    c.execute("INSERT OR IGNORE INTO profile (id, summary) VALUES (1, 'L utilisateur est un etudiant africain, interesse par la philosophie, la geoplitique et la technologie.')")
+    c.execute("INSERT OR IGNORE INTO profile (id, summary) VALUES (1, 'L utilisateur est un etudiant africain, interesse par la philosophie, la geopolitique et la technologie.')")
     conn.commit()
     conn.close()
 
@@ -83,12 +91,32 @@ class KeyPool:
         print(f"[ALERTE] Cle {key[:6]}... bloquee 60s")
 
 def load_keys() -> List[str]:
+    # Charge .env (pour OPENWEATHER_API_KEY, HASS_*, etc.)
+    try:
+        from dotenv import load_dotenv
+        load_dotenv()
+    except ImportError:
+        pass
+
+    # Charge api_keys.txt
     p = Path("api_keys.txt")
-    if not p.exists(): return []
-    return [line.strip() for line in p.read_text(encoding="utf-8").splitlines() if line.strip() and not line.startswith("#")]
+    if not p.exists():
+        return []
+
+    keys = []
+    for line in p.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if "=" in line:
+            k, v = line.split("=", 1)
+            os.environ.setdefault(k.strip(), v.strip())
+        else:
+            keys.append(line)
+    return keys
 
 def load_config() -> dict:
-    if not CONFIG_FILE.exists(): 
+    if not CONFIG_FILE.exists():
         return {"fast_prompt": "Tu es HAL 9000.", "voice": "fr-FR-DeniseNeural"}
     return json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
 
@@ -96,7 +124,7 @@ def save_config(cfg: dict):
     CONFIG_FILE.write_text(json.dumps(cfg, indent=2, ensure_ascii=False), encoding="utf-8")
 
 # ============================================================
-# MOTEUR LLM & MEMOIRE
+# MOTEUR LLM & MEMOIRE (avec tool calling)
 # ============================================================
 async def call_llm(system_prompt: str, user_text: str, pool: KeyPool, max_tokens=MAX_TOKENS) -> str:
     max_retries = 4
@@ -104,45 +132,93 @@ async def call_llm(system_prompt: str, user_text: str, pool: KeyPool, max_tokens
     for attempt in range(max_retries):
         key = await pool.get()
         model_to_use = PRIMARY_MODEL if attempt < 2 else FALLBACK_MODEL
-        
+
         try:
             client = AsyncOpenAI(api_key=key, base_url=API_BASE_URL, timeout=60.0)
-            resp = await client.chat.completions.create(
-                model=model_to_use,
-                messages=[{"role": "system", "content": system_prompt}, {"role": "user", "content": user_text}],
-                temperature=0.7, max_tokens=max_tokens,
-            )
-            return resp.choices[0].message.content.strip()
+            messages = [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_text},
+            ]
+
+            # Boucle tool calling : Agnes peut appeler un ou plusieurs plugins
+            while True:
+                resp = await client.chat.completions.create(
+                    model=model_to_use,
+                    messages=messages,
+                    temperature=0.7,
+                    max_tokens=max_tokens,
+                    tools=TOOLS if TOOLS else None,
+                    tool_choice="auto" if TOOLS else None,
+                )
+                msg = resp.choices[0].message
+
+                if not msg.tool_calls:
+                    return (msg.content or "").strip()
+
+                # Agnes a demandé un outil : on l'exécute et on renvoie le résultat
+                messages.append(msg)
+                for tc in msg.tool_calls:
+                    try:
+                        args = json.loads(tc.function.arguments or "{}")
+                    except json.JSONDecodeError:
+                        args = {}
+                    print(f"[PLUGIN] {tc.function.name}({args})")
+                    result = await execute_tool(tc.function.name, args)
+                    print(f"[PLUGIN] -> {result[:120]}")
+                    messages.append({
+                        "role": "tool",
+                        "tool_call_id": tc.id,
+                        "content": result,
+                    })
+
         except Exception as e:
             last_error = str(e)
             print(f"[API ERREUR {model_to_use}] {last_error}")
             if "429" in last_error or "rate limit" in last_error.lower():
                 pool.mark_429(key)
             elif "404" in last_error or "400" in last_error:
-                continue 
+                continue
             else:
                 raise Exception(f"Erreur API : {last_error}")
     raise Exception(f"Echec API. Derniere erreur : {last_error}")
 
 async def background_learning(user_text: str, ai_response: str, pool: KeyPool):
-    """Tâche de fond : L'IA s'analyse et met à jour son profil utilisateur."""
+    """Tâche de fond : l'IA s'analyse et met à jour son profil utilisateur."""
     print("[MEMOIRE] Analyse de l'interaction en arriere-plan...")
     try:
         conn = get_db_connection()
         profile = conn.execute("SELECT summary FROM profile WHERE id=1").fetchone()["summary"]
-        
+
         analysis_prompt = "Tu es un agent d'apprentissage. Analyse l'échange et mets à jour le profil de l'utilisateur. Sois concis. Ne renvoie que le nouveau résumé."
         text_to_analyze = f"Profil actuel: {profile}\n\nQuestion: {user_text}\nRéponse: {ai_response}\n\nNouveau profil mis à jour:"
-        
-        new_profile = await call_llm(analysis_prompt, text_to_analyze, pool, max_tokens=500)
-        
+
+        # On n'envoie PAS les tools ici pour éviter qu'Agnes appelle la météo
+        # pendant l'analyse de profil.
+        key = await pool.get()
+        client = AsyncOpenAI(api_key=key, base_url=API_BASE_URL, timeout=60.0)
+        r = await client.chat.completions.create(
+            model=FALLBACK_MODEL,
+            messages=[{"role": "system", "content": analysis_prompt},
+                      {"role": "user", "content": text_to_analyze}],
+            max_tokens=500,
+        )
+        new_profile = (r.choices[0].message.content or "").strip()
+
         conn.execute("UPDATE profile SET summary=? WHERE id=1", (new_profile,))
-        
-        # Classification sectorielle (ex: Philosophie, Code, Politique)
+
+        key2 = await pool.get()
+        client2 = AsyncOpenAI(api_key=key2, base_url=API_BASE_URL, timeout=60.0)
         cat_prompt = "Donne un seul mot pour catégoriser cette demande (ex: Philosophie, Geopolitique, Code, Perso)."
-        category = await call_llm(cat_prompt, user_text, pool, max_tokens=10)
-        
-        conn.execute("INSERT INTO interactions (user_text, ai_response, category) VALUES (?, ?, ?)", (user_text, ai_response, category))
+        r2 = await client2.chat.completions.create(
+            model=FALLBACK_MODEL,
+            messages=[{"role": "system", "content": cat_prompt},
+                      {"role": "user", "content": user_text}],
+            max_tokens=10,
+        )
+        category = (r2.choices[0].message.content or "Perso").strip()
+
+        conn.execute("INSERT INTO interactions (user_text, ai_response, category) VALUES (?, ?, ?)",
+                     (user_text, ai_response, category))
         conn.commit()
         conn.close()
         print(f"[MEMOIRE] Profil mis a jour. Categorie : {category}")
@@ -157,8 +233,19 @@ async def mode_fast(user_text: str, pool: KeyPool) -> str:
     conn = get_db_connection()
     profile = conn.execute("SELECT summary FROM profile WHERE id=1").fetchone()["summary"]
     conn.close()
-    
-    enriched_prompt = f"{cfg.get('fast_prompt')}\n\n[MEMOIRE DE L'UTILISATEUR]\n{profile}"
+
+    enriched_prompt = (
+        f"{cfg.get('fast_prompt')}\n\n"
+        "[MEMOIRE DE L'UTILISATEUR]\n"
+        f"{profile}\n\n"
+        "[OUTILS DISPONIBLES]\n"
+        "Tu disposes des outils suivants. Utilise-les SYSTÉMATIQUEMENT quand c'est pertinent, "
+        "sans jamais dire que tu n'y as pas accès :\n"
+        "- plugin_meteo(city) : météo actuelle d'une ville\n"
+        "- plugin_recherche_web(query) : actualités et infos récentes sur Internet\n"
+        "- plugin_pdf_rag(question) : questions sur les PDF locaux de l'utilisateur\n"
+        "- plugin_domotique(action, entity_id) : contrôle Home Assistant (lumières, thermostat)\n"
+    )
     return await call_llm(enriched_prompt, user_text, pool)
 
 async def mode_deep(user_text: str, pool: KeyPool) -> str:
@@ -229,7 +316,6 @@ HTML = """
   #output { max-width:800px; margin-top:10px; padding:15px; background:#0a0a0a; border-left:3px solid #ff2020; white-space:pre-wrap; line-height:1.6; text-align:left; color: #ffaaaa; width: 100%; }
   #transcript { color:#666; font-style:italic; margin-top:10px; }
   
-  /* Modal Admin & Tabs */
   #modal { display:none; position:fixed; top:0; left:0; width:100%; height:100%; background:rgba(0,0,0,0.95); z-index:10; justify-content:center; align-items:center; overflow-y:auto; }
   .modal-content { background:#111; padding:20px; border:1px solid #ff2020; border-radius:8px; width:90%; max-width:900px; margin: 20px; }
   .tabs { display:flex; border-bottom:1px solid #333; margin-bottom:15px; }
@@ -273,14 +359,12 @@ HTML = """
         <button class="tab-btn" onclick="showTab('tab-plugins')">Plugins</button>
       </div>
 
-      <!-- ONGLET PERSONNALITE -->
       <div id="tab-perso" class="tab-content active">
         <label style="color:#aaa;">Prompt Système (Mode Rapide) :</label>
         <textarea id="adminPrompt" style="height:200px;"></textarea>
         <button onclick="savePrompt()">Enregistrer le prompt</button>
       </div>
 
-      <!-- ONGLET VOIX -->
       <div id="tab-voice" class="tab-content">
         <label style="color:#aaa;">Choisir la voix (Edge-TTS) :</label>
         <select id="voiceSelect" style="width:100%; margin-bottom:15px; padding:10px; background:#000; color:#fff; border:1px solid #444;">
@@ -294,7 +378,6 @@ HTML = """
         <button onclick="saveVoice()">Enregistrer la voix</button>
       </div>
 
-      <!-- ONGLET MEMOIRE -->
       <div id="tab-memory" class="tab-content">
         <label style="color:#aaa;">Profil appris par l'IA (Modifiable) :</label>
         <textarea id="memoryProfile" style="height:150px;"></textarea>
@@ -302,10 +385,9 @@ HTML = """
         <p style="color:#666; font-size:12px; margin-top:10px;">HAL met à jour cette mémoire en arrière-plan à chaque conversation.</p>
       </div>
 
-      <!-- ONGLET PROMPT LAB -->
       <div id="tab-lab" class="tab-content">
         <label style="color:#aaa;">1. Pose une question de test :</label>
-        <input type="text" id="testQuestion" placeholder="Ex: Pourquoi les médias sont biaisés ?">
+        <input type="text" id="testQuestion" placeholder="Ex: quel temps fait-il à Paris ?">
         <button onclick="testPrompt()">Tester le prompt</button>
         
         <div id="testResultBox" style="display:none; margin-top:15px;">
@@ -319,13 +401,15 @@ HTML = """
         </div>
       </div>
 
-      <!-- ONGLET PLUGINS -->
       <div id="tab-plugins" class="tab-content">
-        <h3 style="color:#ff2020;">Gestion des Plugins (Bientôt disponible)</h3>
-        <p style="color:#aaa;">Dépose tes fichiers .py de plugins dans le dossier /plugins (en cours de développement).</p>
-        <div style="background:#000; padding:20px; border:1px dashed #444; text-align:center; color:#666;">
-          Aucun plugin installé.
+        <h3 style="color:#ff2020;">Plugins actifs</h3>
+        <div style="background:#000; padding:20px; border:1px solid #444; color:#0f0; font-family:monospace;">
+          <p>✅ plugin_meteo(city) — météo OpenWeatherMap</p>
+          <p>✅ plugin_recherche_web(query) — DuckDuckGo</p>
+          <p>✅ plugin_pdf_rag(question) — PDF locaux (dossier documents_pdf/)</p>
+          <p>✅ plugin_domotique(action, entity_id) — Home Assistant</p>
         </div>
+        <p style="color:#666; font-size:12px;">Les plugins sont chargés depuis hal9000_agnes_plugin.py</p>
       </div>
 
       <div style="margin-top:20px; text-align:right;">
@@ -337,7 +421,6 @@ HTML = """
 <script>
 let recorder, chunks, isRecording = false, workflowInterval;
 
-// --- TABS ---
 function showTab(id) {
   document.querySelectorAll('.tab-content').forEach(el => el.classList.remove('active'));
   document.querySelectorAll('.tab-btn').forEach(el => el.classList.remove('active'));
@@ -345,7 +428,6 @@ function showTab(id) {
   event.target.classList.add('active');
 }
 
-// --- ADMIN DATA ---
 async function openAdmin() {
   const res = await fetch('/api/config'); const data = await res.json();
   document.getElementById('adminPrompt').value = data.fast_prompt;
@@ -371,7 +453,6 @@ async function saveMemory() {
   alert("Mémoire mise à jour !");
 }
 
-// --- PROMPT LAB ---
 async function testPrompt() {
   const q = document.getElementById('testQuestion').value;
   const p = document.getElementById('adminPrompt').value;
@@ -404,7 +485,6 @@ async function improvePrompt() {
   }
 }
 
-// --- VOICE TOGGLE ---
 async function toggleRecord() {
   const btn = document.getElementById('btn'), eye = document.getElementById('eye'), status = document.getElementById('status');
   
@@ -478,16 +558,24 @@ async def set_memory(req: dict):
 
 @app.post("/api/test_prompt")
 async def test_prompt(req: dict):
-    if not POOL: return JSONResponse({"response": "Pas de clés API."})
+    if not POOL or not POOL.keys: return JSONResponse({"response": "Pas de clés API. Remplis api_keys.txt."})
     try:
-        res = await call_llm(req['prompt'], req['question'], POOL, max_tokens=1000)
+        # On enrichit le prompt avec les outils pour que le test reflète l'usage réel
+        enriched = (
+            f"{req['prompt']}\n\n"
+            "[OUTILS DISPONIBLES]\n"
+            "Tu disposes des outils plugin_meteo, plugin_recherche_web, plugin_pdf_rag, "
+            "plugin_domotique. Utilise-les SYSTÉMATIQUEMENT quand c'est pertinent, "
+            "sans jamais dire que tu n'y as pas accès.\n"
+        )
+        res = await call_llm(enriched, req['question'], POOL, max_tokens=1000)
         return JSONResponse({"response": res})
     except Exception as e:
         return JSONResponse({"response": f"Erreur: {e}"})
 
 @app.post("/api/improve_prompt")
 async def improve_prompt(req: dict):
-    if not POOL: return JSONResponse({"new_prompt": None})
+    if not POOL or not POOL.keys: return JSONResponse({"new_prompt": None})
     meta_prompt = "Tu es un expert en ingénierie de prompt. Réécris le prompt fourni en fonction des critiques. Ne renvoie QUE le nouveau prompt."
     user_text = f"Prompt actuel :\n{req['current_prompt']}\n\nCritiques :\n{req['feedback']}"
     try:
@@ -505,12 +593,11 @@ async def voice(audio: UploadFile = File(...), mode: str = Form("fast")):
         loop = asyncio.get_event_loop()
         transcript = await loop.run_in_executor(None, _transcribe_sync, data)
         if not transcript: return JSONResponse({"transcript": "", "response": "Je n'ai pas compris."})
-        if not POOL: return JSONResponse({"transcript": transcript, "response": "api_keys.txt vide."})
+        if not POOL or not POOL.keys: return JSONResponse({"transcript": transcript, "response": "api_keys.txt vide."})
         
         if mode == "deep": response_text = await mode_deep(transcript, POOL)
         else: response_text = await mode_fast(transcript, POOL)
 
-        # Lancement de l'apprentissage en tâche de fond (non bloquant)
         asyncio.create_task(background_learning(transcript, response_text, POOL))
 
         audio_path = await synthesize_voice(response_text)

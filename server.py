@@ -29,7 +29,7 @@ except Exception as e:
 # CONFIGURATION
 # ============================================================
 API_BASE_URL = os.getenv("AGNES_BASE_URL", "https://apihub.agnes-ai.com/v1")
-PRIMARY_MODEL = os.getenv("AGNES_MODEL", "agnes-2.5-flash")
+PRIMARY_MODEL = os.getenv("AGNES_MODEL", "agnes-3.0-pro")
 FALLBACK_MODEL = "agnes-2.5-flash"
 RPM_PAR_CLE = 10
 MAX_TOKENS = 8192
@@ -122,6 +122,22 @@ def load_config() -> dict:
 
 def save_config(cfg: dict):
     CONFIG_FILE.write_text(json.dumps(cfg, indent=2, ensure_ascii=False), encoding="utf-8")
+def save_config(cfg: dict):
+    CONFIG_FILE.write_text(json.dumps(cfg, indent=2, ensure_ascii=False), encoding="utf-8")
+
+# ============================================================
+# RÈGLE D'OUTILS (injectée dans tous les prompts)
+# ============================================================
+TOOL_RULE = (
+    "\n\n[OUTILS DISPONIBLES]\n"
+    "RÈGLE ABSOLUE : tu ne réponds JAMAIS « je n'ai pas accès ». "
+    "Tu disposes de 5 outils : plugin_meteo(city), plugin_recherche_web(query), "
+    "plugin_pdf_rag(question), plugin_plan_rag(question), plugin_domotique(action, entity_id). "
+    "Dès qu'une question concerne la météo, l'actualité, un document PDF, un plan/dessin, ou la domotique, "
+    "tu DOIS appeler l'outil correspondant.\n"
+    "Pour les questions sur les plans d'architecture/ingénierie (surfaces, dimensions, annotations), "
+    "utilise plugin_plan_rag.\n"
+)
 
 # ============================================================
 # MOTEUR LLM & MEMOIRE (avec tool calling)
@@ -233,19 +249,7 @@ async def mode_fast(user_text: str, pool: KeyPool) -> str:
     conn = get_db_connection()
     profile = conn.execute("SELECT summary FROM profile WHERE id=1").fetchone()["summary"]
     conn.close()
-
-    enriched_prompt = (
-        f"{cfg.get('fast_prompt')}\n\n"
-        "[MEMOIRE DE L'UTILISATEUR]\n"
-        f"{profile}\n\n"
-        "[OUTILS DISPONIBLES]\n"
-        "Tu disposes des outils suivants. Utilise-les SYSTÉMATIQUEMENT quand c'est pertinent, "
-        "sans jamais dire que tu n'y as pas accès :\n"
-        "- plugin_meteo(city) : météo actuelle d'une ville\n"
-        "- plugin_recherche_web(query) : actualités et infos récentes sur Internet\n"
-        "- plugin_pdf_rag(question) : questions sur les PDF locaux de l'utilisateur\n"
-        "- plugin_domotique(action, entity_id) : contrôle Home Assistant (lumières, thermostat)\n"
-    )
+    enriched_prompt = f"{cfg.get('fast_prompt')}\n\n[MEMOIRE DE L'UTILISATEUR]\n{profile}{TOOL_RULE}"
     return await call_llm(enriched_prompt, user_text, pool)
 
 async def mode_deep(user_text: str, pool: KeyPool) -> str:
@@ -558,16 +562,10 @@ async def set_memory(req: dict):
 
 @app.post("/api/test_prompt")
 async def test_prompt(req: dict):
-    if not POOL or not POOL.keys: return JSONResponse({"response": "Pas de clés API. Remplis api_keys.txt."})
+    if not POOL or not POOL.keys:
+        return JSONResponse({"response": "Pas de clés API. Remplis api_keys.txt."})
     try:
-        # On enrichit le prompt avec les outils pour que le test reflète l'usage réel
-        enriched = (
-            f"{req['prompt']}\n\n"
-            "[OUTILS DISPONIBLES]\n"
-            "Tu disposes des outils plugin_meteo, plugin_recherche_web, plugin_pdf_rag, "
-            "plugin_domotique. Utilise-les SYSTÉMATIQUEMENT quand c'est pertinent, "
-            "sans jamais dire que tu n'y as pas accès.\n"
-        )
+        enriched = f"{req['prompt']}{TOOL_RULE}"
         res = await call_llm(enriched, req['question'], POOL, max_tokens=1000)
         return JSONResponse({"response": res})
     except Exception as e:
@@ -611,3 +609,19 @@ async def voice(audio: UploadFile = File(...), mode: str = Form("fast")):
 if __name__ == "__main__":
     import uvicorn
     uvicorn.run(app, host="127.0.0.1", port=8000, log_level="info")
+# ============================================================
+# TOOL_RULE
+# ============================================================
+TOOL_RULE = (
+    "\n\n[OUTILS DISPONIBLES]\n"
+    "RÈGLE ABSOLUE : tu ne réponds JAMAIS « je n'ai pas accès ». "
+    "Tu disposes de 5 outils : plugin_meteo(city), plugin_recherche_web(query), "
+    "plugin_pdf_rag(question), plugin_plan_rag(question), plugin_domotique(action, entity_id).\n"
+    "Pour les questions sur les plans d'architecture/ingénierie (surfaces, dimensions, annotations), "
+    "utilise plugin_plan_rag.\n"
+    "RÈGLE DE CITATION : quand un outil retourne des extraits, tu ne dois citer QUE les valeurs "
+    "explicitement présentes dans ces extraits (ex: « Office 11.05 m² »). "
+    "Tu ne dois JAMAIS inventer de chiffre, de surface ou de détail qui n'est pas dans les extraits. "
+    "Si l'information demandée n'est pas dans les extraits, dis : « cette information n'est pas "
+    "présente dans les documents » et cite les extraits disponibles.\n"
+)

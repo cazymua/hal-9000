@@ -22,6 +22,34 @@ import asyncio
 from pathlib import Path
 from typing import Optional, Dict, Any
 import re  # à ajouter en haut du fichier, avec les autres imports
+from planlens.document import open_document
+from PIL import Image
+import pytesseract
+
+
+   
+
+pdf_path = "documents_pdf/26077-RDF-M3-A-5003.pdf"
+
+with open_document(pdf_path) as doc:
+    print("=== Types de pages ===")
+    for row in doc.page_map():
+        print(f"Page {row.page}: kind={row.kind}, label={row.label}")
+
+    print("\n=== Recherche 'Office' ===")
+    hits = doc.search("Office")
+    for hit in hits:
+        print(hit)
+
+    print("\n=== Recherche 'm²' ===")
+    hits2 = doc.search("m²")
+    for hit in hits2:
+        print(hit)
+
+    print("\n=== Recherche 'Storage' ===")
+    hits3 = doc.search("Storage")
+    for hit in hits3:
+        print(hit)
 
 async def plugin_meteo(city: str, units: str = "metric", lang: str = "fr") -> str:
     api_key = os.getenv("OPENWEATHER_API_KEY")
@@ -252,6 +280,56 @@ async def plugin_domotique(action: str, entity_id: Optional[str] = None,
         return f"HA erreur : {e.response.status_code}"
     except Exception as e:
         return f"Erreur domotique : {type(e).__name__} — {e}"
+# ============================================================
+# PLUGIN 5 : plugin_plan_rag
+# ============================================================
+def plugin_plan_rag(question: str, pdf_dir: str = "documents_pdf") -> str:
+    try:
+        from planlens.document import open_document
+    except ImportError:
+        return "ERREUR TECHNIQUE : planlens non installé."
+
+    from pathlib import Path
+    p = Path(pdf_dir)
+    if not p.exists():
+        return f"ERREUR : le dossier '{pdf_dir}' n'existe pas."
+
+    # Extraire les mots-clés de la question
+    q_low = question.lower()
+    keywords = []
+    if any(w in q_low for w in ["superficie", "surface", "m²", "m2", "aire"]):
+        keywords.append("m²")
+    if "office" in q_low or "bureau" in q_low:
+        keywords.append("Office")
+    if "storage" in q_low or "stockage" in q_low:
+        keywords.append("Storage")
+    if "hall" in q_low:
+        keywords.append("Hall")
+    if not keywords:
+        keywords.append(question)
+
+    results = []
+    for pdf_file in p.glob("*.pdf"):
+        try:
+            with open_document(str(pdf_file)) as doc:
+                for kw in keywords:
+                    hits = doc.search(kw, fuzzy=True)
+                    if isinstance(hits, dict):
+                        n_hits = hits.get("n_hits", 0)
+                        if n_hits > 0:
+                            results.append(f"=== {pdf_file.name} ===")
+                            for hit in hits.get("hits", [])[:5]:
+                                page = hit.get("page", "?")
+                                snippet = hit.get("snippet", "")
+                                if "m²" in snippet or "m2" in snippet or kw == "m²":
+                                    results.append(f"[EXTRAIT] Page {page}: {snippet}")
+        except Exception as e:
+            results.append(f"Erreur lecture {pdf_file.name}: {e}")
+
+    if not results:
+        return f"Aucun résultat pour « {question} » dans les plans."
+
+    return "EXTRAITS DES PLANS (à citer tels quels) :\n" + "\n".join(results)[:2500]
 
 
 # ============================================================
@@ -313,6 +391,18 @@ TOOLS = [
             },
         },
     },
+    {
+    "type": "function",
+    "function": {
+        "name": "plugin_plan_rag",
+        "description": "Lire les annotations de surface et les dimensions dans les PDF de plans d'architecture/ingénierie (y compris le texte vectoriel SHX caché). Utilisez cet outil quand l'utilisateur pose une question sur des plans, 	 des dessins, des surfaces ou des dimensions.",
+        "parameters": {
+            "type": "object",
+            "properties": {"question": {"type": "string"}},
+            "required": ["question"],
+        },
+    },
+},
 ]
 
 
@@ -327,6 +417,8 @@ async def execute_tool(name: str, args: dict) -> str:
             return plugin_recherche_web(**args)
         if name == "plugin_pdf_rag":
             return plugin_pdf_rag(**args)
+        if name == "plugin_plan_rag":
+            return plugin_plan_rag(**args)
         if name == "plugin_domotique":
             return await plugin_domotique(**args)
         return f"Outil inconnu : {name}"
